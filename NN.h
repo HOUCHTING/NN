@@ -12,7 +12,7 @@
 #define NN_MALLOC malloc
 #endif //NN_MALLOC
 
-#define INPUT 28*28
+#define INPUT (28*28)
 #define MAT_AT(mat, i, j) (mat).es[(i)*(mat.strides)+(j)]
 #define MAT_ONEMINUS(mat, i, j) (1 - (mat.es)[(i)*(mat.strides)+(j)])
 #define NN_OUTPUT(nn) (nn).as[(nn).count]
@@ -79,25 +79,53 @@ void updateNN(NN ti, NN_train g, float eps);
 Mat_float ans_set(Mat_float testset, size_t d);
 void onthot(Mat_float Dst, Mat_float ans_col);
 void train(NN ti, NN_train g, Mat_float test, size_t epoch, float eps);
-//void backprop(NN nn, Mat_float ev, )
-//void mat_sum(Mat_int Dst, Mat_int A);
 Mat_float mat_at_row(Mat_float m, size_t row);
 Mat_float mat_at_col(Mat_float m, size_t col);
 
-
-#endif // NN_H
-
-#ifdef NN_IMPLEMENTATION
+/* Additional public functions (previously only defined under
+ * NN_IMPLEMENTATION, so other translation units could not call them). */
+void matfloat_realloc(Mat_float *m);
+void matfloat_free(Mat_float *m);
+void nn_free(NN *nn);
+void train_free(NN_train *g);
+float deriverelu(float a);
+void mat_relu(Mat_float mat);
+void mat_deriverelu(Mat_float Dst, Mat_float mat);
+void mat_softmax(Mat_float mat);
+void mat_fill(Mat_float A, int n);
+void clean_nn_output_result(NN nn);
+void release_and_create(NN_train train);
+void print_nn(NN nn, int padding);
+void mat_multiplyoneminus(Mat_float Dst, Mat_float A);
+void forwardrelusoftmax(NN nn, Mat_float data);
+void backwardrelusoftmax(NN ti, NN_train g, Mat_float golden);
+void trainsoftmax(NN ti, NN_train g, Mat_float test, size_t epoch, float eps);
 
 #define mat_alloc(type, rows, cols) \
     ((mat##type##_alloc)  \
         (rows, cols)    \
     )
 
+#define printmat(mat, name, padding) _Generic((mat), \
+    Mat_int: printmat_int,             \
+    Mat_float: printmat_float          \
+)(mat, name, padding)
+
+#define PRINT_MAT(mat) _Generic((mat), \
+    Mat_int: printmat_int,             \
+    Mat_float: printmat_float          \
+)(mat, #mat, 4)
+
+
+#endif // NN_H
+
+#ifdef NN_IMPLEMENTATION
+
 Mat_int matint_alloc(size_t rows, size_t cols)
 {
     Mat_int m = {.rows = rows, .cols = cols, .strides = cols};
     m.es = malloc((sizeof(*m.es)*rows*cols));
+    assert(rows == 0 || cols == 0 || m.es != NULL);
     return m;
 }
 
@@ -105,6 +133,7 @@ Mat_float matfloat_alloc(size_t rows, size_t cols)
 {
     Mat_float m = {.rows = rows, .cols = cols, .strides = cols};
     m.es = malloc((sizeof(*m.es)*rows*cols));
+    assert(rows == 0 || cols == 0 || m.es != NULL);
     return m;
 }
 
@@ -112,6 +141,67 @@ void matfloat_realloc(Mat_float *m)
 {
     free(m->es);
     m->es = malloc(sizeof(*m->es) * m->rows * m->cols);
+    assert(m->rows == 0 || m->cols == 0 || m->es != NULL);
+    m->strides = m->cols;
+}
+
+void matfloat_free(Mat_float *m)
+{
+    if(m == NULL) return;
+    free(m->es);
+    m->es = NULL;
+    m->rows = 0;
+    m->cols = 0;
+    m->strides = 0;
+}
+
+void nn_free(NN *nn)
+{
+    if(nn == NULL) return;
+    for(size_t l = 0; l < nn->count; ++l)
+    {
+        matfloat_free(&nn->ws[l]);
+        matfloat_free(&nn->bs[l]);
+    }
+    for(size_t l = 0; l <= nn->count; ++l)
+    {
+        matfloat_free(&nn->as[l]);
+    }
+    free(nn->ws);
+    free(nn->bs);
+    free(nn->as);
+    nn->ws = NULL;
+    nn->bs = NULL;
+    nn->as = NULL;
+    /* nn->arch is borrowed from the caller and is not freed here. */
+    nn->arch = NULL;
+    nn->count = 0;
+}
+
+void train_free(NN_train *g)
+{
+    if(g == NULL) return;
+    for(size_t l = 0; l < g->count; ++l)
+    {
+        matfloat_free(&g->dws[l]);
+        matfloat_free(&g->dbs[l]);
+    }
+    for(size_t l = 0; l <= g->count; ++l)
+    {
+        matfloat_free(&g->das[l]);
+        matfloat_free(&g->dzs[l]);
+    }
+    free(g->dws);
+    free(g->dbs);
+    free(g->das);
+    free(g->dzs);
+    g->dws = NULL;
+    g->dbs = NULL;
+    g->das = NULL;
+    g->dzs = NULL;
+    /* g->arch is borrowed from the caller and is not freed here. */
+    g->arch = NULL;
+    g->count = 0;
 }
 
 void mat_copy(Mat_float dst, Mat_float src)
@@ -156,6 +246,8 @@ float deriverelu(float a)
 
 void mat_deriverelu(Mat_float Dst, Mat_float mat)
 {
+    assert(Dst.rows == mat.rows);
+    assert(Dst.cols == mat.cols);
     for(size_t r = 0; r < Dst.rows; ++r)
     {
         for(size_t c = 0; c < Dst.cols; ++c)
@@ -188,19 +280,34 @@ void mat_sigmoid(Mat_float mat)
 
 void mat_softmax(Mat_float mat)
 {
-    float total = 0;
+    if(mat.rows == 0 || mat.cols == 0) return;
+
+    /* Subtract the maximum logit (not a fixed constant) so exp() can
+     * neither overflow for large logits nor underflow to a zero total
+     * for very negative logits. */
+    float max = MAT_AT(mat, 0, 0);
     for(size_t i = 0 ; i < mat.rows; ++i)
     {
         for(size_t j = 0; j < mat.cols; ++j)
         {
-            total += exp(MAT_AT(mat, i, j) - 10);
+            if(MAT_AT(mat, i, j) > max) max = MAT_AT(mat, i, j);
+        }
+    }
+
+    double total = 0;
+    for(size_t i = 0 ; i < mat.rows; ++i)
+    {
+        for(size_t j = 0; j < mat.cols; ++j)
+        {
+            total += exp((double)MAT_AT(mat, i, j) - (double)max);
         }
     }
     for(size_t i = 0 ; i < mat.rows; ++i)
     {
         for(size_t j = 0; j < mat.cols; ++j)
         {
-            MAT_AT(mat, i, j) = exp(MAT_AT(mat, i, j) - 10) / total;
+            MAT_AT(mat, i, j) =
+                (float)(exp((double)MAT_AT(mat, i, j) - (double)max) / total);
         }
     }
 }
@@ -231,8 +338,13 @@ void nn_initial(NN nn)
 {
     for(size_t l = 0; l < nn.count; ++l)
     {
-        mat_initial(nn.ws[l], -0.2, 0.2);
-        mat_initial(nn.bs[l], -0.2, 0.2);
+        /* He initialization for ReLU layers: weights ~ U(-a, a) with
+         * a = sqrt(6 / fan_in), so Var(w) = 2 / fan_in regardless of
+         * layer width (the old fixed +/-0.2 made the 784-wide first
+         * layer explode). Biases start at zero. */
+        float limit = sqrtf(6.0f / (float)nn.ws[l].cols);
+        mat_initial(nn.ws[l], -limit, limit);
+        mat_zero(nn.bs[l]);
     }
 }
 
@@ -242,13 +354,15 @@ void mat_fill(Mat_float A, int n)
     {
         for(size_t c = 0; c < A.cols; ++c)
         {
-            MAT_AT(A, r, c) = 0;
+            MAT_AT(A, r, c) = (float)n;
         }
     }
 }
 
 NN nn_alloc(size_t *arch , size_t arch_count)
 {
+    assert(arch != NULL);
+    assert(arch_count >= 2);
     NN nn;
     nn.count = arch_count - 1;
 
@@ -257,7 +371,7 @@ NN nn_alloc(size_t *arch , size_t arch_count)
     assert(nn.ws != NULL);
     nn.bs = malloc(sizeof(*nn.bs)*nn.count);
     assert(nn.bs != NULL);
-    nn.as = malloc(sizeof(*nn.ws)*arch_count);
+    nn.as = malloc(sizeof(*nn.as)*arch_count);
     assert(nn.as != NULL);
 
     nn.as[0] = mat_alloc(float, arch[0], 1);
@@ -277,6 +391,8 @@ NN nn_alloc(size_t *arch , size_t arch_count)
 
 NN_train train_alloc(size_t *arch , size_t arch_count)
 {
+    assert(arch != NULL);
+    assert(arch_count >= 2);
     NN_train train;
     train.count = arch_count - 1;
 
@@ -290,33 +406,29 @@ NN_train train_alloc(size_t *arch , size_t arch_count)
     train.dzs = malloc(sizeof(*train.dzs)*arch_count);
     assert(train.dzs != NULL);
 
-    // TODO: can delete this shit
     train.das[0] = mat_alloc(float, arch[0], 1);
+    mat_fill(train.das[0], 0);
     train.dzs[0] = mat_alloc(float, arch[0], 1);
+    mat_fill(train.dzs[0], 0);
 
     for(size_t l = 1; l < arch_count; ++l)
     {
         train.dws[l-1] = mat_alloc(float, arch[l], train.das[l-1].rows);
+        mat_fill(train.dws[l-1], 0);
         train.dbs[l-1] = mat_alloc(float, arch[l], 1);
+        mat_fill(train.dbs[l-1], 0);
         train.das[l] = mat_alloc(float, arch[l], 1);
+        mat_fill(train.das[l], 0);
         train.dzs[l] = mat_alloc(float, arch[l], 1);
+        mat_fill(train.dzs[l], 0);
     }
     return train;
 }
 
-#define printmat(mat, name, padding) _Generic((mat), \
-    Mat_int: printmat_int,             \
-    Mat_float: printmat_float          \
-)(mat, name, padding)
-
-#define PRINT_MAT(mat) _Generic((mat), \
-    Mat_int: printmat_int,             \
-    Mat_float: printmat_float          \
-)(mat, #mat, 4)
-
 void clean_nn_output_result(NN nn)
 {
-    for(size_t l = 0; l < nn.count; ++l)
+    /* Include as[nn.count], the output layer. */
+    for(size_t l = 0; l <= nn.count; ++l)
     {
         for(size_t r = 0; r < nn.as[l].rows; ++r)
         {
@@ -522,22 +634,26 @@ void mat_minus(Mat_float Dst, Mat_float A, Mat_float B)
 
 void mat_divide(Mat_float Dst, int number)
 {
+    assert(number != 0);
     for(size_t r = 0; r < Dst.rows; ++r)
     {
         for(size_t c = 0; c < Dst.cols; ++c)
         {
-            MAT_AT(Dst, r, c) = MAT_AT(Dst, r, c) - number;
+            MAT_AT(Dst, r, c) = MAT_AT(Dst, r, c) / (float)number;
         }
     }
 }
 
 void forward(NN nn, Mat_float data)
 {
+    assert(nn.count >= 1);
     assert(data.rows == 1);
-    assert(data.cols == (28*28 + 1));
+    /* One label column followed by arch[0] raw pixels (784 for MNIST). */
+    assert(data.cols == nn.arch[0] + 1);
     for(size_t i = 0; i < nn.arch[0]; ++i)
     {
-        MAT_AT(nn.as[0], i, 0) = MAT_AT(data, 0, i+1);
+        /* Normalize raw 0-255 pixels to roughly [0, 1]. */
+        MAT_AT(nn.as[0], i, 0) = MAT_AT(data, 0, i+1) / 255.0f;
     }
     for(size_t l = 0; l < nn.count; ++l)
     {
@@ -549,13 +665,16 @@ void forward(NN nn, Mat_float data)
 
 void forwardrelusoftmax(NN nn, Mat_float data)
 {
+    assert(nn.count >= 1);
     assert(data.rows == 1);
-    assert(data.cols == (28*28 + 1));
+    /* One label column followed by arch[0] raw pixels (784 for MNIST). */
+    assert(data.cols == nn.arch[0] + 1);
     for(size_t i = 0; i < nn.arch[0]; ++i)
     {
-        MAT_AT(nn.as[0], i, 0) = MAT_AT(data, 0, i+1);
+        /* Normalize raw 0-255 pixels to roughly [0, 1]. */
+        MAT_AT(nn.as[0], i, 0) = MAT_AT(data, 0, i+1) / 255.0f;
     }
-    for(size_t l = 0; l < nn.count-1; ++l)
+    for(size_t l = 0; l + 1 < nn.count; ++l)
     {
         mat_dot(nn.as[l+1], nn.ws[l], nn.as[l]);
         mat_add(nn.as[l+1], nn.as[l+1], nn.bs[l]);
@@ -570,8 +689,8 @@ void cost_mse(Mat_float cost, Mat_float golden, Mat_float output)
 {
     assert(golden.rows == output.rows);
     assert(golden.cols == output.cols);
-    assert(golden.rows == output.rows);
-    assert(golden.cols == output.cols);
+    assert(cost.rows == golden.rows);
+    assert(cost.cols == 1);
 
     for(size_t t = 0; t < golden.rows; ++t)
     {
@@ -581,6 +700,8 @@ void cost_mse(Mat_float cost, Mat_float golden, Mat_float output)
 
 float total_cost(NN nn, Mat_float golden)
 {
+    assert(golden.cols == 1);
+    assert(golden.rows == NN_OUTPUT(nn).rows);
     float cost = 0;
     for(size_t t = 0; t < golden.rows; ++t)
     {
@@ -591,6 +712,7 @@ float total_cost(NN nn, Mat_float golden)
 
 void backward(NN ti, NN_train g, Mat_float golden)
 {
+    assert(ti.count >= 1);
     size_t ac = ti.count - 1;
 
     // da
@@ -672,6 +794,7 @@ void backwardrelusoftmax(NN ti, NN_train g, Mat_float golden)
 */
 void backwardrelusoftmax(NN ti, NN_train g, Mat_float golden)
 {
+    assert(ti.count >= 1);
     size_t ac = ti.count - 1;
 
     // dz
@@ -695,7 +818,10 @@ void backwardrelusoftmax(NN ti, NN_train g, Mat_float golden)
         mat_dot_tranA(g.das[l], ti.ws[l], g.dzs[l+1]);
         // dz
         mat_fill(g.dzs[l], 0);
-        mat_deriverelu(g.dzs[l], ti.as[l+1]);
+        /* ReLU derivative of layer l itself, not layer l+1
+         * (as[l+1] also has the wrong size: 10 vs 20 here,
+         * which read past the end of the allocation). */
+        mat_deriverelu(g.dzs[l], ti.as[l]);
         mat_multiply(g.dzs[l], g.das[l], g.dzs[l]);
        
         
@@ -731,11 +857,6 @@ void updateNN(NN ti, NN_train g, float eps)
             }
         }
     }
-    //printmat(g.dws[2], "g.dws[2]", 4);
-    printmat(g.dzs[3], "dzs3", 4);
-    printmat(ti.as[3], "ass3", 4);
-    //printmat(g.dzs[3], "dZ3", 10);
-    //printmat(g.dws[2], "dW3", 20);
 }
 
 Mat_float ans_set(Mat_float testset, size_t d)
@@ -746,78 +867,89 @@ Mat_float ans_set(Mat_float testset, size_t d)
 void onthot(Mat_float Dst, Mat_float ans_col)
 {
     assert(Dst.cols == 1);
+    assert(Dst.rows >= 1);
     assert(ans_col.rows == 1);
-    assert(ans_col.cols == (INPUT + 1));
+    assert(ans_col.cols >= 1);
+    float label = MAT_AT(ans_col, 0, 0);
+    if(!(label >= 0.0f && label < (float)Dst.rows))
+    {
+        fprintf(stderr, "onthot: label %f out of range [0, %zu)\n",
+                (double)label, Dst.rows);
+        abort();
+    }
     mat_zero(Dst);
-    size_t ans_int = MAT_AT(ans_col, 0, 0);
-    MAT_AT(Dst, ans_int, 0) = 1;
+    MAT_AT(Dst, (size_t)label, 0) = 1;
 }
 
 void train(NN ti, NN_train g, Mat_float test, size_t epoch, float eps)
 {
-    size_t set;
+    assert(test.rows >= 1);
+    /* Allocated once and reused; the old code leaked one per sample. */
+    Mat_float golden_mat = mat_alloc(float, ti.arch[ti.count], 1);
     for(size_t t = 0; t < epoch; ++t)
     {
-        set = t % test.rows;
-        Mat_float golden_mat = mat_alloc(float, 10, 1);
+        size_t set = t % test.rows;
         Mat_float ans_col = ans_set(test, set);
         onthot(golden_mat, ans_col);
 
-        printf("cost: %f\n", total_cost(ti, golden_mat));
         forward(ti, ans_col);
+        /* Cost of this sample, after forward (it used to be printed
+         * before forward, i.e. the previous sample's output). */
+        if(t % 1000 == 0)
+            printf("step %zu cost: %f\n", t, total_cost(ti, golden_mat));
         backward(ti, g, golden_mat);
-#if 0
-        printmat(g.dzs[3], "dZ3", 10);
-        printmat(g.dzs[2], "dZ2", 10);
-        printmat(g.dzs[1], "dZ1", 10);
-#endif
         updateNN(ti, g, eps);
         clean_nn_output_result(ti);
-        release_and_create(g);
+        /* Gradient buffers are fully overwritten by backward();
+         * no need to free/realloc them every sample. */
     }
+    matfloat_free(&golden_mat);
 }
 
 void trainsoftmax(NN ti, NN_train g, Mat_float test, size_t epoch, float eps)
 {
-    size_t set;
+    assert(test.rows >= 1);
+    /* Allocated once and reused; the old code leaked one per sample. */
+    Mat_float golden_mat = mat_alloc(float, ti.arch[ti.count], 1);
     for(size_t t = 0; t < epoch; ++t)
     {
-        set = t % test.rows;
-        Mat_float golden_mat = mat_alloc(float, 10, 1);
+        size_t set = t % test.rows;
         Mat_float ans_col = ans_set(test, set);
         onthot(golden_mat, ans_col);
 
-        printf("cost: %f\n", total_cost(ti, golden_mat));
         forwardrelusoftmax(ti, ans_col);
+        /* Cost of this sample, after forward (it used to be printed
+         * before forward, i.e. the previous sample's output). */
+        if(t % 1000 == 0)
+            printf("step %zu cost: %f\n", t, total_cost(ti, golden_mat));
         backwardrelusoftmax(ti, g, golden_mat);
-#if 0
-        printmat(g.dzs[3], "dZ3", 10);
-        printmat(g.dzs[2], "dZ2", 10);
-        printmat(g.dzs[1], "dZ1", 10);
-#endif
         updateNN(ti, g, eps);
         clean_nn_output_result(ti);
-        release_and_create(g);
+        /* Gradient buffers are fully overwritten by backward();
+         * no need to free/realloc them every sample. */
     }
+    matfloat_free(&golden_mat);
 }
 
 Mat_float mat_at_row(Mat_float m, size_t row)
 {
-    return (Mat_float) 
+    assert(row < m.rows);
+    return (Mat_float)
     {
         .rows = 1,
         .cols = m.cols,
         .strides = m.strides,
-        .es = m.es + (row * m.cols)
+        .es = m.es + (row * m.strides)
     };
 }
 Mat_float mat_at_col(Mat_float m, size_t col)
 {
+    assert(col < m.cols);
     return (Mat_float)
     {
         .rows = m.rows,
         .cols = 1,
-        .strides = m.cols, 
+        .strides = m.strides,
         .es = m.es + col
     };
 }
