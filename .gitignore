@@ -1,0 +1,6 @@
+/main
+/test
+*.o
+*.aux
+*.log
+train.csv
